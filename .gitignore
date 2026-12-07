@@ -1,0 +1,6 @@
+out/
+dist/
+pkg/jre/
+pkg/app/
+pkg/*.exe
+pkg/*.dll
