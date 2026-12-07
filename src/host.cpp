@@ -33,6 +33,11 @@
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Microsoft.Web.WebView2.Core.h>
 #include <windows.ui.composition.interop.h>
+#include <windows.graphics.interop.h>
+#include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.Foundation.Numerics.h>
+#include <d2d1.h>
+#pragma comment(lib, "d2d1.lib")
 #include <delayimp.h>
 #include <mutex>
 #include <cmath>
@@ -250,7 +255,8 @@ void ShowKeyboard() {   // UI thread
             std::wstring retype = now.substr(same);
             st = same;
             if (web::Active()) {
-                web::Type(n - st, retype);
+                // the Xbox keyboard already types straight into the sign-in page; sending it again put every letter
+                // in twice (code boxes showed "HH", 12-07). Only keep track of the text here.
             } else {
                 std::lock_guard<std::mutex> l(g_inMu);
                 for (size_t i = st; i < n; i++) PushKey(8);
@@ -739,9 +745,11 @@ namespace WUC = winrt::Windows::UI::Composition;
 
 CoreWebView2Environment g_env{nullptr};
 CoreWebView2Controller g_ctl{nullptr};
-CoreWebView2CompositionController g_cc{nullptr};   // mouse input goes in here, as a real mouse would
+CoreWebView2CompositionController g_cc{nullptr};
+WUC::ShapeVisual g_arrow{nullptr};   // the pointer, drawn above the page   // mouse input goes in here, as a real mouse would
 CoreWebView2 g_view{nullptr};
-WUC::ContainerVisual g_root{nullptr};
+WUC::ContainerVisual g_root{nullptr};   // the browser draws in here
+WUC::ContainerVisual g_outer{nullptr};  // the browser layer, then the arrow above it
 std::atomic<bool> g_on{false};
 std::wstring g_answer;
 winrt::handle g_done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
@@ -759,17 +767,11 @@ const wchar_t kInject[] = LR"JS((function () {
   window.__gvSign = true;
   const host = window.chrome && window.chrome.webview;
   if (!host) return;
-  let dot = null, help = null;
+  // the pointer itself is drawn by the app above the page (a page's own top layer could hide a page-drawn one)
+  let help = null;
   function add() {
     const root = document.body || document.documentElement;
     if (!root) return false;
-    if (!dot) {
-      dot = document.createElement("div");
-      dot.style.cssText = "position:fixed;left:0;top:0;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;" +
-        "background:rgba(255,255,255,.92);border:3px solid #1a1a1a;box-shadow:0 0 6px rgba(0,0,0,.6);" +
-        "z-index:2147483647;pointer-events:none;display:none";
-      root.appendChild(dot);
-    }
     if (!help) {
       help = document.createElement("div");
       help.textContent = "Left Stick Pointer  \u00b7  A Select  \u00b7  View Keyboard  \u00b7  B Back  \u00b7  Hold View + Menu to Quit";
@@ -779,7 +781,7 @@ const wchar_t kInject[] = LR"JS((function () {
       root.appendChild(help);
       // beta notice (owner 12-07: warn players it is a beta and that how Jagex sees Xbox Dev Mode is not known)
       const beta = document.createElement("div");
-      beta.textContent = "Beta  ·  Not made or approved by Jagex  ·  How Jagex sees play from Xbox Dev Mode is not known. Play at your own risk.";
+      beta.textContent = "Beta  \u00b7  Not made or approved by Jagex  \u00b7  How Jagex sees play from Xbox Dev Mode is not known. Play at your own risk.";
       beta.style.cssText = "position:fixed;left:50%;top:16px;transform:translateX(-50%);padding:8px 20px;" +
         "border-radius:18px;background:rgba(120,72,0,.92);color:#fff4dc;font:600 14px Segoe UI,Arial,sans-serif;" +
         "letter-spacing:.2px;z-index:2147483646;pointer-events:none;white-space:nowrap";
@@ -787,12 +789,6 @@ const wchar_t kInject[] = LR"JS((function () {
     }
     return true;
   }
-  // the dot sits where the browser itself puts the mouse, so it always matches what a click hits
-  window.addEventListener("mousemove", function (e) {
-    if (!add()) return;
-    dot.style.display = "block";
-    dot.style.transform = "translate(" + e.clientX + "px," + e.clientY + "px)";
-  }, true);
   document.addEventListener("DOMContentLoaded", add);
 })();)JS";
 
@@ -844,9 +840,58 @@ void Mouse(CoreWebView2MouseEventKind kind, int wheel = 0) {
 }
 
 void ShowPointer() {
-    wchar_t m[64];
-    swprintf(m, 64, L"{\"cx\":%.0f,\"cy\":%.0f}", g_cx, g_cy);
-    try { g_view.PostWebMessageAsJson(m); } catch (...) {}
+    if (!g_arrow || g_cx < 0) return;
+    try {
+        g_arrow.Offset({g_cx, g_cy, 0.0f});
+        g_arrow.IsVisible(true);
+    } catch (...) {}
+}
+
+// the arrow's outline for the composition shape (Direct2D path, tip at 0,0)
+struct ArrowShape : winrt::implements<ArrowShape, winrt::Windows::Graphics::IGeometrySource2D,
+                                      ABI::Windows::Graphics::IGeometrySource2DInterop> {
+    static winrt::com_ptr<ID2D1Geometry> Make(ID2D1Factory* f) {
+        winrt::com_ptr<ID2D1PathGeometry> g;
+        winrt::check_hresult(f->CreatePathGeometry(g.put()));
+        winrt::com_ptr<ID2D1GeometrySink> k;
+        winrt::check_hresult(g->Open(k.put()));
+        const D2D1_POINT_2F p[] = {{0, 0}, {0, 25}, {6.5f, 19.5f}, {10.5f, 29}, {15, 27}, {11, 17.5f}, {18.5f, 17.5f}};
+        k->BeginFigure(p[0], D2D1_FIGURE_BEGIN_FILLED);
+        k->AddLines(p + 1, 6);
+        k->EndFigure(D2D1_FIGURE_END_CLOSED);
+        winrt::check_hresult(k->Close());
+        return g.as<ID2D1Geometry>();
+    }
+    HRESULT __stdcall GetGeometry(ID2D1Geometry** out) noexcept override {
+        try {
+            winrt::com_ptr<ID2D1Factory> f;
+            winrt::check_hresult(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, f.put_void()));
+            *out = Make(f.get()).detach();
+            return S_OK;
+        } catch (...) { return E_FAIL; }
+    }
+    HRESULT __stdcall TryGetGeometryUsingFactory(ID2D1Factory* f, ID2D1Geometry** out) noexcept override {
+        try { *out = Make(f).detach(); return S_OK; } catch (...) { return E_FAIL; }
+    }
+};
+
+void MakeArrow() {
+    try {
+        WUC::CompositionPath path(winrt::make<ArrowShape>());
+        auto shape = g_comp.CreateSpriteShape(g_comp.CreatePathGeometry(path));
+        shape.FillBrush(g_comp.CreateColorBrush({255, 255, 255, 255}));
+        shape.StrokeBrush(g_comp.CreateColorBrush({255, 16, 16, 16}));
+        shape.StrokeThickness(1.6f);
+        g_arrow = g_comp.CreateShapeVisual();
+        g_arrow.Size({22.0f, 32.0f});
+        g_arrow.Scale({1.35f, 1.35f, 1.0f});   // TV size
+        g_arrow.Shapes().Append(shape);
+        g_arrow.IsVisible(false);
+        g_outer.Children().InsertAtTop(g_arrow);
+    } catch (winrt::hresult_error const& e) {
+        Log("sign-in page: pointer not drawn 0x%08lx", (unsigned long)e.code());
+        g_arrow = nullptr;
+    }
 }
 
 // the page's answer: Jagex's launcher link (https://secure.runescape.com/m=weblogin/launcher-redirect?code=..,
@@ -874,9 +919,13 @@ winrt::Windows::Foundation::IAsyncAction Start() {   // UI thread
     g_target = g_comp.CreateTargetForCurrentView();
     g_root = g_comp.CreateContainerVisual();
     g_root.RelativeSizeAdjustment({1.0f, 1.0f});
-    g_target.Root(g_root);
+    g_outer = g_comp.CreateContainerVisual();
+    g_outer.RelativeSizeAdjustment({1.0f, 1.0f});
+    g_outer.Children().InsertAtTop(g_root);
+    g_target.Root(g_outer);
     auto cc = co_await g_env.CreateCoreWebView2CompositionControllerAsync(CoreWebView2ControllerWindowReference::CreateFromCoreWindow(win));
     cc.RootVisualTarget(g_root);
+    MakeArrow();
     g_cc = cc;
     g_ctl = cc;
     auto b = win.Bounds();
@@ -951,9 +1000,11 @@ void Close() {   // UI thread
     g_view = nullptr;
     g_ctl = nullptr;
     g_cc = nullptr;
+    g_arrow = nullptr;
     g_env = nullptr;
     if (g_target) g_target.Root(nullptr);
     g_root = nullptr;
+    g_outer = nullptr;
     g_target = nullptr;
     Log("sign-in page: closed");
 }
@@ -983,7 +1034,7 @@ void Pad() {
     if (g_kbOpen) { g_btnWas = b; return; }
     auto bounds = CoreWindow::GetForCurrentThread().Bounds();
     float w = bounds.Width, h = bounds.Height;
-    if (g_cx < 0) { g_cx = w / 2; g_cy = h / 2; }
+    if (g_cx < 0) { g_cx = w / 2; g_cy = h / 2; ShowPointer(); }
     double x = r.LeftThumbstickX, y = r.LeftThumbstickY, m = std::sqrt(x * x + y * y);
     if (m > 0.18) {
         double k = (m - 0.18) / 0.82, speed = 2.0 + 16.0 * k * k;
