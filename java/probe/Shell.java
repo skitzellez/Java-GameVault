@@ -22,6 +22,7 @@ public class Shell {
     static Rectangle dst = new Rectangle(0, 0, 1280, 720);   // where the view lands on the TV
     static BufferedImage tv = new BufferedImage(1280, 720, BufferedImage.TYPE_INT_RGB);
     static PrintStream log;
+    static boolean j2me;                    // a Java phone game: FreeJ2ME-Plus runs it, the pad presses phone keys
 
     public static void main(String[] args) throws Throwable {
         File dir = new File(System.getProperty("probe.dir", "."));
@@ -35,12 +36,21 @@ public class Shell {
             try (java.util.jar.JarFile jf = new java.util.jar.JarFile(jar)) {
                 java.util.jar.Manifest mf = jf.getManifest();
                 String mc = mf == null ? null : mf.getMainAttributes().getValue("Main-Class");
-                if (mc == null) throw new IllegalStateException("no Main-Class in " + jar + " (not a program jar)");
-                target = mc.trim();
+                String midlet = mf == null ? null : mf.getMainAttributes().getValue("MIDlet-1");
+                // a phone game (J2ME: MIDlet-1 and no Main-Class, or the link says so): FreeJ2ME-Plus, appreej2me_plus.jar
+                j2me = Boolean.getBoolean("shell.j2me") || (mc == null && midlet != null);
+                if (!j2me && mc == null) throw new IllegalStateException("no Main-Class in " + jar + " (not a program jar)");
+                target = j2me ? "org.recompile.freej2me.FreeJ2ME" : mc.trim();
             }
         }
         String[] targetArgs = System.getProperty("shell.args", "").isEmpty() ? new String[0]
             : System.getProperty("shell.args").split(" ");
+        if (j2me) {
+            // FreeJ2ME checks this and starts a second copy of itself without it; Xbox apps can't start one
+            System.setProperty("file.encoding", "ISO_8859_1");
+            // file:///E:/... (FreeJ2ME URL-decodes it; the file:/E:/... form came back "File not found")
+            targetArgs = new String[] { new File(jar).toURI().toString().replaceFirst("^file:/+", "file:///") };
+        }
         log.println("shell: starting " + target + " " + String.join(" ", targetArgs));
 
         // RuneLite's Windows-only window helper (rlicn_<arch>.dll) needs a real HWND and crashes under
@@ -70,8 +80,13 @@ public class Shell {
         Thread.currentThread().join();
     }
 
+    static Robot robot;
+    static java.lang.reflect.Field midletField;   // FreeJ2ME's Mobile.midlet: null again once the game has closed
+    static boolean midletSeen;
+
     static void screenLoop(File dir, boolean pc) throws Throwable {
         Robot robot = new Robot();
+        Shell.robot = robot;
         // test hooks on the console: LocalState/test.txt line 1 = shell.clicks, line 2 = shell.keys
         File t = new File(dir, "test.txt");
         if (t.exists()) {
@@ -106,7 +121,7 @@ public class Shell {
             tg.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             tg.drawImage(img, dst.x, dst.y, dst.width, dst.height, null);
             tg.dispose();
-            if (!pc) drawPointer(tv.createGraphics(), mx, my);
+            if (!pc && !j2me) drawPointer(tv.createGraphics(), mx, my);
             if (pc) {
                 if (now - lastShot > 3000) {
                     ImageIO.write(tv, "png", new File(dir, "shot.png"));
@@ -146,6 +161,19 @@ public class Shell {
                     robot.mousePress(InputEvent.BUTTON1_DOWN_MASK);
                     robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK);
                 }
+            }
+            // a phone game that closed itself (its Exit): FreeJ2ME then only shows "APP TERMINATED!" and stays open;
+            // ending here sends the player back to Game Vault (the host's exit hook)
+            if (j2me && frames % 15 == 0) {
+                try {
+                    if (midletField == null) {
+                        midletField = Class.forName("org.recompile.mobile.Mobile").getDeclaredField("midlet");
+                        midletField.setAccessible(true);
+                    }
+                    boolean running = midletField.get(null) != null;
+                    if (running) midletSeen = true;
+                    else if (midletSeen) { log.println("shell: the phone game closed itself: back to Game Vault"); System.exit(0); }
+                } catch (Throwable e) { if (frames % 900 == 0) log.println("shell: midlet check " + e); }
             }
             if (frames % 300 == 150 && Boolean.getBoolean("shell.dump")) dumpTree();
             if (++frames % 900 == 1) log.println("shell: frame " + frames);
@@ -228,15 +256,29 @@ public class Shell {
             Canvas best = null;
             for (Frame f : Frame.getFrames()) if (f.isShowing()) best = biggest(f, best);
             game = best;
-            if (best != null && best.getWidth() > 200 && best.getHeight() > 150) {
-                Point p = best.getLocationOnScreen();
-                Rectangle r = new Rectangle(p.x, p.y, best.getWidth(), best.getHeight()).intersection(all);
+            Component area = best;
+            if (j2me) {   // FreeJ2ME's phone screen (FreeJ2ME$LCD, a panel under its menu bar) fills the TV
+                area = null;
+                for (Frame f : Frame.getFrames()) if (f.isShowing() && area == null) area = findLcd(f);
+            }
+            if (area != null && area.getWidth() > 200 && area.getHeight() > 150) {
+                Point p = area.getLocationOnScreen();
+                Rectangle r = new Rectangle(p.x, p.y, area.getWidth(), area.getHeight()).intersection(all);
                 if (!r.equals(view)) log.println("shell: game area " + r);
                 view = r;
             } else {
                 view = null;
             }
         });
+    }
+
+    static Component findLcd(Container c) {
+        for (Component k : c.getComponents()) {
+            if (!k.isShowing()) continue;
+            if (k.getClass().getName().endsWith("$LCD")) return k;
+            if (k instanceof Container) { Component r = findLcd((Container) k); if (r != null) return r; }
+        }
+        return null;
     }
 
     static Canvas biggest(Container c, Canvas best) {
@@ -269,6 +311,11 @@ public class Shell {
     // a character from the Xbox keyboard: pressed, typed, released, straight to whatever has keyboard focus
     // (the game canvas, or a RuneLite text box), so any letter or symbol works without a keyboard layout
     static void typeChar(char c) {
+        if (j2me) {   // FreeJ2ME's keys: the phone's 0-9 on the number pad, * on E, # on R
+            int vk = c >= '0' && c <= '9' ? KeyEvent.VK_NUMPAD0 + (c - '0') : c == '*' ? KeyEvent.VK_E : c == '#' ? KeyEvent.VK_R : 0;
+            if (vk != 0 && robot != null) { robot.keyPress(vk); robot.keyRelease(vk); }
+            return;
+        }
         focusGame();
         Component t = KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner();
         if (t == null) t = game;
@@ -282,7 +329,21 @@ public class Shell {
         q.postEvent(new KeyEvent(t, KeyEvent.KEY_RELEASED, now, mods, code, c));
     }
 
+    // Phone keys from the pad (FreeJ2ME-Plus's own keyboard layout): A / RT = OK (Enter), X / LT = 5,
+    // LB = left soft key (Q), RB and B = right soft key (W, most games' Back), D-pad / right stick = arrows
+    static void replayPhone(Robot r, int type, int a, int b) {
+        switch (type) {
+            case 2: r.keyPress(a == 3 ? KeyEvent.VK_NUMPAD5 : KeyEvent.VK_ENTER); break;
+            case 3: r.keyRelease(a == 3 ? KeyEvent.VK_NUMPAD5 : KeyEvent.VK_ENTER); break;
+            case 4: { int k = a < 0 ? KeyEvent.VK_Q : KeyEvent.VK_W; r.keyPress(k); r.keyRelease(k); break; }
+            case 5: r.keyPress(a == 27 ? KeyEvent.VK_W : a); break;
+            case 6: r.keyRelease(a == 27 ? KeyEvent.VK_W : a); break;
+            case 7: typeChar((char) a); break;
+        }
+    }
+
     static void replay(Robot r, int type, int a, int b) {
+        if (j2me) { replayPhone(r, type, a, b); return; }
         switch (type) {
             case 1: { mx = a; my = b; Point p = toScreen(a, b); r.mouseMove(p.x, p.y); break; }
             case 2: r.mousePress(a == 3 ? InputEvent.BUTTON3_DOWN_MASK : InputEvent.BUTTON1_DOWN_MASK); break;

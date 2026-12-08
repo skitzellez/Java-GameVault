@@ -160,6 +160,8 @@ Thank you for playing. 💙
 - [Bolt](https://codeberg.org/Adamcake/Bolt) by Adamcake: the open-source launcher whose Jagex Account sign-in steps
   this app follows.
 - [Microsoft WebView2](https://learn.microsoft.com/microsoft-edge/webview2/): the sign-in page (BSD licence).
+- [FreeJ2ME-Plus](https://github.com/TASEmulators/freej2me-plus) and the FreeJ2ME authors: Java phone games
+  (GPLv3; it includes [ASM](https://asm.ow2.io), BSD licence). Shipped unchanged as `app/freej2me_plus.jar`.
 
 Old School RuneScape and Jagex are trademarks of Jagex Ltd. This project is not affiliated with Jagex.
 
@@ -168,5 +170,5 @@ Old School RuneScape and Jagex are trademarks of Jagex Ltd. This project is not 
 Game Vault · Java's own code (`src/`, `java/probe/`, the build files): [PolyForm Noncommercial 1.0.0](LICENSE),
 Copyright (c) 2026 Skitzelles: free to use and share, not for sale, and the notice stays.
 The changed and added OpenJDK and Caciocavallo classes in `java/patch/` and `java/patch-base/` stay under their own
-licence, GPLv2 + Classpath Exception. OpenJDK, Caciocavallo, RuneLite and WebView2 keep their own licences
+licence, GPLv2 + Classpath Exception. OpenJDK, Caciocavallo, RuneLite, WebView2 and FreeJ2ME-Plus keep their own licences
 (copies in `pkg/Assets/Licenses/`).

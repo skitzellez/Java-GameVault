@@ -64,6 +64,7 @@ namespace {
 FILE* g_log = nullptr;
 std::wstring g_local;
 std::wstring g_jar;                       // a .jar to run (from the link); empty = Old School RuneScape (RuneLite)
+bool g_j2me = false;                      // a Java phone game (link j2me=1): FreeJ2ME-Plus runs it, saves in LocalState\j2me
 std::wstring g_exitUri = L"gamevault:";   // where View + Menu goes back to (the link's launchOnExit)
 std::atomic<bool> g_javaStarted{false};
 std::atomic<bool> g_quit{false};       // leaving: the window loop in Run stops
@@ -108,8 +109,12 @@ jint JNICALL JvmPrintf(FILE*, const char* fmt, va_list ap) {
     fflush(g_log);
     return r;
 }
+void BackFromJvmExit();
 void JNICALL JvmExit(jint code) {
     Log("JVM exit hook: code %d", code);
+    // the program closed itself (System.exit): the process ends right after this, so Game Vault is opened here and
+    // now (12-08: a phone game that closed left the player on the Xbox home, Game Vault not running)
+    BackFromJvmExit();
 }
 void JNICALL JvmAbort() {
     Log("JVM abort hook");
@@ -301,6 +306,24 @@ void RequestExit() {   // any thread: back to Game Vault (the link's launchOnExi
     });
 }
 
+// from the JVM's exit hook (a Java thread): the link is opened on the window's thread, as RequestExit does (from the
+// Java thread itself it threw), and this waits for it, up to 5 s, before the process ends
+void BackFromJvmExit() {
+    if (g_quit.exchange(true) || !g_disp) return;   // View + Menu already went back
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_disp.RunAsync(CoreDispatcherPriority::High, [done] {
+        try {
+            winrt::Windows::System::Launcher::LaunchUriAsync(winrt::Windows::Foundation::Uri(winrt::hstring(g_exitUri)))
+                .Completed([done](auto&&, auto&&) { SetEvent(done); });
+        } catch (winrt::hresult_error const& e) {
+            Log("JVM exit: link failed 0x%08lx", (unsigned long)e.code());
+            SetEvent(done);
+        }
+    });
+    DWORD w = WaitForSingleObject(done, 5000);
+    Log("JVM exit: back to %s (%s)", Narrow(g_exitUri).c_str(), w == WAIT_OBJECT_0 ? "sent" : "timed out");
+}
+
 void RequestKeyboard() {   // any thread
     if (g_disp) g_disp.RunAsync(CoreDispatcherPriority::Normal, [] { try { ShowKeyboard(); } catch (winrt::hresult_error const& e) { Log("keyboard failed 0x%08lx", (unsigned long)e.code()); } });
 }
@@ -386,6 +409,16 @@ void PollPad() {
         Push(1, (int)g_px, (int)g_py);
     }
     auto b = r.Buttons, old = g_lastButtons;
+    // Game Vault 12-07 (bizzle6791 10-28: one combo back to Game Vault in every emulator): Menu + LB + RB, 2 s
+    {
+        static ULONGLONG quickSinceA = 0;
+        const uint32_t q = (uint32_t)(GamepadButtons::Menu | GamepadButtons::LeftShoulder | GamepadButtons::RightShoulder);
+        const uint32_t bb = (uint32_t)b;
+        if ((bb & q) == q && !(bb & (uint32_t)GamepadButtons::View)) {
+            if (!quickSinceA) quickSinceA = GetTickCount64();
+            else if (GetTickCount64() - quickSinceA > 2000) { quickSinceA = 0; RequestExit(); }
+        } else quickSinceA = 0;
+    }
     bool view = (b & GamepadButtons::View) == GamepadButtons::View, menu = (b & GamepadButtons::Menu) == GamepadButtons::Menu;
     static ULONGLONG viewSince = 0, comboSince = 0;
     static bool viewSpoiled = false;    // Menu was pressed during this View press: no keyboard
@@ -665,10 +698,12 @@ void RunJava() {
         "-XX:+PerfDisableSharedMem",
         "-XX:ErrorFile=" + Fwd(g_local) + "/hs_err_%p.log",
         "-Djava.home=" + Fwd(jre),
-        "-Djava.class.path=" + Fwd(pkg) + "/app/probe.jar;" + (g_jar.empty() ? Fwd(pkg) + "/app/RuneLite.jar" : Fwd(g_jar)),
+        // (a jar also gets FreeJ2ME-Plus, app\freej2me_plus.jar: the shell starts it for a phone game, 12-08)
+        "-Djava.class.path=" + Fwd(pkg) + "/app/probe.jar;" + (g_jar.empty() ? Fwd(pkg) + "/app/RuneLite.jar" : Fwd(g_jar) + ";" + Fwd(pkg) + "/app/freej2me_plus.jar"),
         "-Djava.io.tmpdir=" + Fwd(tmp),
         "-Duser.home=" + Fwd(g_local),
-        "-Duser.dir=" + (g_jar.empty() ? Fwd(g_local) : Fwd(g_jar.substr(0, g_jar.find_last_of(L"\/")))),   // a jar finds its files next to it
+        // a jar finds its files next to it; a phone game's settings and saves (FreeJ2ME's config, rms folders) stay in the app
+        "-Duser.dir=" + (g_jar.empty() ? Fwd(g_local) : g_j2me ? Fwd(g_local) + "/j2me" : Fwd(g_jar.substr(0, g_jar.find_last_of(L"\/")))),
         "-Djava.security.properties=" + Fwd(pkg) + "/app/xbox.security",
         "-Dprobe.dir=" + Fwd(g_local),
         // AWT: our PlatformGraphicsInfo (in desktop-patch.jar) hands out Caciocavallo's toolkit/screen
@@ -698,6 +733,14 @@ void RunJava() {
         opts.push_back("-Dshell.runelite=true");
     } else {
         opts.push_back("-Dshell.jar=" + Fwd(g_jar));
+        if (g_j2me) {
+            CreateDirectoryW((g_local + L"\\j2me").c_str(), nullptr);
+            // FreeJ2ME writes its freej2me_system, config and rms folders by relative paths: those open from the
+            // current folder (the read-only package folder until now), not from user.dir
+            if (!SetCurrentDirectoryW((g_local + L"\\j2me").c_str())) Log("j2me: current folder not set (%lu)", GetLastError());
+            opts.push_back("-Dshell.j2me=true");
+            opts.push_back("-Dfile.encoding=ISO_8859_1");   // FreeJ2ME restarts itself without it (no second process on Xbox)
+        }
     }
     std::vector<JavaVMOption> vo;
     for (auto& o : opts) { vo.push_back({const_cast<char*>(o.c_str()), nullptr}); Log("opt %s", o.c_str()); }
@@ -1017,6 +1060,16 @@ void Pad() {
     if (pads.Size() == 0) return;
     auto r = pads.GetAt(0).GetCurrentReading();
     uint32_t b = (uint32_t)r.Buttons;
+    // Game Vault 12-07 (bizzle6791 10-28: one combo back to Game Vault in every emulator): Menu + LB + RB, 2 s
+    {
+        static ULONGLONG quickSinceB = 0;
+        const uint32_t q = (uint32_t)(GamepadButtons::Menu | GamepadButtons::LeftShoulder | GamepadButtons::RightShoulder);
+        const uint32_t bb = b;
+        if ((bb & q) == q && !(bb & (uint32_t)GamepadButtons::View)) {
+            if (!quickSinceB) quickSinceB = GetTickCount64();
+            else if (GetTickCount64() - quickSinceB > 2000) { quickSinceB = 0; RequestExit(); }
+        } else quickSinceB = 0;
+    }
     bool view = b & (uint32_t)GamepadButtons::View, menu = b & (uint32_t)GamepadButtons::Menu;
     static ULONGLONG viewSince = 0, comboSince = 0;
     static bool spoiled = false;
@@ -1326,6 +1379,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                     std::wstring k = e.Name().c_str();
                     if (k == L"jar") jar = e.Value().c_str();
                     else if (k == L"launchOnExit") g_exitUri = e.Value().c_str();
+                    else if (k == L"j2me") g_j2me = e.Value() == L"1";
                 }
             }
             if (g_activated) {
