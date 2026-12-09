@@ -226,11 +226,40 @@ std::atomic<bool> g_kbOpen{false};
 void PushKey(int vk) { Push(5, vk, 0); Push(6, vk, 0); }
 namespace web {   // the sign-in page (below): while it is open, the keyboard types into it
 bool Active();
-void Type(size_t backspaces, std::wstring const& text);
-void Enter();
+bool Controlled();
+winrt::fire_and_forget AskKeyboard();
+void SetText(std::wstring const& text);
+winrt::fire_and_forget Enter();
+void Fit(float covered);
+void KeyboardClosed();
+}
+ULONGLONG g_kbOpenedAt = 0;   // the keyboard closes and opens again while it moves to our box: that close is ignored
+
+// keyboard shows/hides (UI thread; once). The sign-in page moves up above the keyboard instead of sitting behind
+// it, and a keyboard the page opened by itself is taken over (12-08: the page's own one typed letters twice)
+void HookPane() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    InputPane::GetForCurrentView().Showing([](auto&&, winrt::Windows::UI::ViewManagement::InputPaneVisibilityEventArgs const& a) {
+        a.EnsuredFocusedElementInView(true);
+        if (!web::Active()) return;
+        // the Xbox keyboard tells apps 0 for what it covers: then the bottom half is taken as covered
+        float cov = a.OccludedRect().Height;
+        if (cov <= 0) cov = CoreWindow::GetForCurrentThread().Bounds().Height * 0.5f;
+        web::Fit(cov);
+    });
+    InputPane::GetForCurrentView().Hiding([](auto&&, auto&&) {
+        if (GetTickCount64() - g_kbOpenedAt < 700) return;
+        g_kbOpen = false;
+        Log("keyboard closed");
+        if (web::Active()) { web::KeyboardClosed(); web::Fit(0); }
+    });
 }
 
-void ShowKeyboard() {   // UI thread
+// the Xbox keyboard on our own "text box" (UI thread). prefill = what is already in the box (the sign-in page);
+// password = the keyboard hides the letters
+void OpenKeyboard(std::wstring const& prefill, bool password) {
     if (!g_text) {
         g_text = CoreTextServicesManager::GetForCurrentView().CreateEditContext();
         g_text.InputScope(CoreTextInputScope::Text);
@@ -260,8 +289,9 @@ void ShowKeyboard() {   // UI thread
             std::wstring retype = now.substr(same);
             st = same;
             if (web::Active()) {
-                // the Xbox keyboard already types straight into the sign-in page; sending it again put every letter
-                // in twice (code boxes showed "HH", 12-07). Only keep track of the text here.
+                // the sign-in page: the box picked is set to exactly this text (12-08: letters still came out
+                // twice and the page's own typing is now blocked while the keyboard is up)
+                if (web::Controlled()) web::SetText(now);
             } else {
                 std::lock_guard<std::mutex> l(g_inMu);
                 for (size_t i = st; i < n; i++) PushKey(8);
@@ -277,14 +307,22 @@ void ShowKeyboard() {   // UI thread
             a.Result(CoreTextSelectionUpdatingResult::Succeeded);
         });
         g_text.FocusRemoved([](auto&&, auto&&) { g_kbOpen = false; });
-        InputPane::GetForCurrentView().Hiding([](auto&&, auto&&) { g_kbOpen = false; Log("keyboard closed"); });
     }
+    HookPane();
+    g_kbOpenedAt = GetTickCount64();
     g_text.NotifyFocusLeave();
-    g_kb.clear();
+    g_text.InputScope(password ? CoreTextInputScope::Password : CoreTextInputScope::Text);
+    g_kb = prefill;
     g_text.NotifyFocusEnter();
     bool ok = InputPane::GetForCurrentView().TryShow();
     g_kbOpen = ok;
     Log("keyboard open -> %d", ok ? 1 : 0);
+}
+
+void ShowKeyboard() {   // UI thread
+    // the sign-in page: its own keyboard types into the box picked (12-08: taking it over fought the page)
+    if (web::Active()) { HookPane(); InputPane::GetForCurrentView().TryShow(); return; }
+    OpenKeyboard(L"", false);
 }
 
 void HideKeyboard() {   // UI thread
@@ -833,6 +871,92 @@ const wchar_t kInject[] = LR"JS((function () {
     return true;
   }
   document.addEventListener("DOMContentLoaded", add);
+
+  // the Xbox keyboard (12-08). While it is up the app owns the box: the page's own typing is blocked (it put letters
+  // in twice) and the box is set to exactly what the keyboard shows. One-letter code boxes are filled in a row.
+  let el = null, row = null, note = null, noteTimer = 0, skipUntil = 0;
+  function textBox(e) {
+    if (!e || e.disabled) return false;
+    if (e.tagName === "TEXTAREA") return true;
+    return e.tagName === "INPUT" && !/^(button|submit|reset|checkbox|radio|hidden|file|image|range|color)$/i.test(e.type);
+  }
+  function put(e, v) {
+    const proto = e.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value").set.call(e, v);
+    e.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: v }));
+  }
+  function guard(ev) {   // only real key presses and typing are stopped, never the app's own changes
+    if (!el || !ev.isTrusted) return;
+    if (ev.type === "beforeinput" || ev.key === "Backspace" || ev.key === "Delete" || (ev.key && ev.key.length === 1)) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }
+  }
+  ["keydown", "keypress", "beforeinput"].forEach(t => window.addEventListener(t, guard, true));
+  // the Xbox keyboard sends each letter twice (as text and as a key press, 12-08): the same change again within a
+  // few milliseconds is dropped. A person pressing the same key twice is far slower than that.
+  // In the one-letter code boxes the letter comes once as "composition" text, the page jumps to the next box, and
+  // the same letter then lands there as plain text ~110 ms later (12-08 log): that second copy is dropped too.
+  let lastKind = "", lastAt = 0, compData = null, compBox = null, compAt = 0;
+  window.addEventListener("beforeinput", ev => {
+    if (!ev.isTrusted || el) return;
+    const kind = ev.inputType + "|" + (ev.data || ""), now = performance.now(), gap = Math.round(now - lastAt);
+    let drop = kind === lastKind && gap < 60;
+    if (!drop && ev.inputType === "insertText" && compData !== null && ev.data === compData &&
+        ev.target !== compBox && now - compAt < 500) drop = true;
+    if (ev.inputType === "insertCompositionText") { compData = ev.data; compBox = ev.target; compAt = now; }
+    else if (ev.inputType === "insertText") compData = null;
+    if (drop) { ev.preventDefault(); ev.stopImmediatePropagation(); compData = null; }
+    else { lastKind = kind; lastAt = now; }
+    host.postMessage("t:" + ev.inputType + " " + gap + "ms" + (drop ? " dropped" : ""));   // never the letters
+  }, true);
+  window.__gvKb = {
+    open() {
+      const a = document.activeElement;
+      if (a && a.tagName === "IFRAME") return "F";
+      if (!textBox(a)) return "";
+      el = a; row = null;
+      if (a.maxLength === 1) {
+        const box = a.closest("form") || (a.parentElement && a.parentElement.parentElement) || document.body;
+        const all = Array.from(box.querySelectorAll("input")).filter(e => textBox(e) && e.maxLength === 1);
+        if (all.length > 1) row = all.slice(all.indexOf(a));
+      }
+      el.scrollIntoView({ block: "center" });
+      return (el.type === "password" ? "P" : "T") + (row ? row.map(e => e.value).join("") : el.value);
+    },
+    set(t) {
+      if (!el) return;
+      t = String(t).replace(/[\r\n]/g, "");
+      if (row) row.forEach((e, i) => { const c = t[i] || ""; if (e.value !== c) put(e, c); });
+      else if (el.value !== t) put(el, t);
+    },
+    done() {
+      if (!el) return;
+      const t = row ? row.map(e => e.value).join("") : el.value;
+      const last = row ? row[Math.min(Math.max(t.length - 1, 0), row.length - 1)] : el;
+      (row || [el]).forEach(e => e.dispatchEvent(new Event("change", { bubbles: true })));
+      el = null; row = null; skipUntil = Date.now() + 800;   // handing the box back must not open the keyboard again
+      try { last.focus(); } catch (e) {}
+    },
+    fit() {
+      const a = el || document.activeElement;
+      if (a && a !== document.body && a.scrollIntoView) a.scrollIntoView({ block: "center" });
+    },
+    say(msg) {
+      const root = document.body || document.documentElement;
+      if (!root) return;
+      if (!note) {
+        note = document.createElement("div");
+        note.style.cssText = "position:fixed;left:50%;top:40%;transform:translateX(-50%);padding:14px 28px;" +
+          "border-radius:22px;background:rgba(12,12,16,.92);color:#fff;font:600 18px Segoe UI,Arial,sans-serif;" +
+          "z-index:2147483647;pointer-events:none;white-space:nowrap";
+      }
+      note.textContent = msg;
+      root.appendChild(note);
+      clearTimeout(noteTimer);
+      noteTimer = setTimeout(() => note.remove(), 2500);
+    }
+  };
 })();)JS";
 
 std::wstring Json(std::wstring const& t) {   // a JSON string, quotes included
@@ -859,21 +983,67 @@ void Key(const wchar_t* key, int vk, bool text) {
     Cdp(L"Input.dispatchKeyEvent", j);
 }
 
-void Type(size_t backspaces, std::wstring const& text) {
-    for (size_t i = 0; i < backspaces; i++) Key(L"Backspace", 8, false);
-    std::wstring run;
-    for (wchar_t c : text) {
-        if (c == L'\r' || c == L'\n') {
-            if (!run.empty()) { Cdp(L"Input.insertText", L"{\"text\":" + Json(run) + L"}"); run.clear(); }
-            Enter();
-        } else {
-            run += c;
-        }
-    }
-    if (!run.empty()) Cdp(L"Input.insertText", L"{\"text\":" + Json(run) + L"}");
+std::atomic<bool> g_owned{false};   // the keyboard is up and the app owns the page's box (see __gvKb in kInject)
+bool Controlled() { return g_owned; }
+
+void Script(std::wstring const& js) {
+    try { if (g_view) g_view.ExecuteScriptAsync(winrt::hstring(js)); } catch (...) {}
 }
 
-void Enter() { Key(L"Enter", 13, true); }
+// View on the page: which box is picked? Then the keyboard opens on it, with what is already typed there
+winrt::fire_and_forget AskKeyboard() {   // UI thread
+    static bool asking = false;
+    if (!g_view || asking || g_owned) co_return;
+    asking = true;
+    std::wstring got;
+    try {
+        auto r = co_await g_view.ExecuteScriptAsync(L"window.__gvKb ? window.__gvKb.open() : 'F'");
+        auto v = winrt::Windows::Data::Json::JsonValue::Parse(r);
+        if (v.ValueType() == winrt::Windows::Data::Json::JsonValueType::String) got = v.GetString().c_str();
+    } catch (...) { got = L"F"; }
+    co_await winrt::resume_foreground(g_disp);
+    asking = false;
+    if (!g_view || (g_kbOpen && got.empty())) co_return;
+    if (got.empty()) {   // nothing to type into yet
+        Log("keyboard: no box picked");
+        Script(L"window.__gvKb && window.__gvKb.say('Select a box with A first, then press View')");
+        co_return;
+    }
+    // "F": the box is inside a frame the app cannot reach: the page types on its own, as before
+    g_owned = got[0] != L'F';
+    Log("keyboard: %s", got[0] == L'F' ? "page types itself" : got[0] == L'P' ? "password box" : "text box");   // never the text
+    OpenKeyboard(g_owned ? got.substr(1) : L"", got[0] == L'P');
+}
+
+void SetText(std::wstring const& text) { Script(L"window.__gvKb && window.__gvKb.set(" + Json(text) + L")"); }
+
+// Enter on the keyboard: the box is handed back to the page first, then Enter goes to it
+winrt::fire_and_forget Enter() {
+    if (!g_view) co_return;
+    if (g_owned.exchange(false)) {
+        try { co_await g_view.ExecuteScriptAsync(L"window.__gvKb && window.__gvKb.done()"); } catch (...) {}
+        co_await winrt::resume_foreground(g_disp);
+    }
+    Key(L"Enter", 13, true);
+}
+
+void KeyboardClosed() {   // closed without Enter (B on the keyboard)
+    if (g_owned.exchange(false)) Script(L"window.__gvKb && window.__gvKb.done()");
+}
+
+// the keyboard covers `covered` (window units) at the bottom: the page shrinks to the rest, at normal size so
+// more of it fits, and the picked box is brought into view. 0 = full screen and TV size again
+void Fit(float covered) {
+    if (!g_ctl) return;
+    try {
+        auto b = CoreWindow::GetForCurrentThread().Bounds();
+        float h = (std::max)(b.Height - (std::max)(covered, 0.0f), 200.0f);
+        g_ctl.Bounds({0, 0, b.Width, h});
+        g_ctl.ZoomFactor(covered > 0 ? 1.0f : kZoom);
+        Log("sign-in page: %s", covered > 0 ? "moved above the keyboard" : "full screen");
+        Script(L"setTimeout(function () { window.__gvKb && window.__gvKb.fit(); }, 60)");
+    } catch (...) {}
+}
 
 // the pointer through WebView2's own mouse input (not DevTools: Jagex's guard blocked the page that way, 12-07)
 void Mouse(CoreWebView2MouseEventKind kind, int wheel = 0) {
@@ -1020,6 +1190,12 @@ winrt::Windows::Foundation::IAsyncAction Start() {   // UI thread
     g_view.ProcessFailed([](auto&&, CoreWebView2ProcessFailedEventArgs const& a) {
         Log("sign-in page: browser process failed %d", (int)a.ProcessFailedKind());
     });
+    g_view.WebMessageReceived([](auto&&, CoreWebView2WebMessageReceivedEventArgs const& a) {
+        std::wstring m;
+        try { m = a.TryGetWebMessageAsString().c_str(); } catch (...) {}
+        if (m.rfind(L"t:", 0) == 0) Log("page typing: %s", Narrow(m.substr(2)).c_str());   // kind + timing only
+    });
+    HookPane();
     co_await g_view.AddScriptToExecuteOnDocumentCreatedAsync(kInject);
     g_on = true;
 }
