@@ -331,10 +331,12 @@ void HideKeyboard() {   // UI thread
     g_kbOpen = false;
 }
 
+void RunState(const char* state);   // (below)
 void RequestExit() {   // any thread: back to Game Vault (the link's launchOnExit), then quit
     static std::atomic<bool> once{false};
     if (once.exchange(true) || !g_disp) return;
     g_quit = true;
+    RunState("closed");
     Log("View + Menu: back to %s", Narrow(g_exitUri).c_str());
     g_disp.RunAsync(CoreDispatcherPriority::Normal, [] {
         try {
@@ -348,6 +350,7 @@ void RequestExit() {   // any thread: back to Game Vault (the link's launchOnExi
 // Java thread itself it threw), and this waits for it, up to 5 s, before the process ends
 void BackFromJvmExit() {
     if (g_quit.exchange(true) || !g_disp) return;   // View + Menu already went back
+    RunState("closed");
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_disp.RunAsync(CoreDispatcherPriority::High, [done] {
         try {
@@ -539,6 +542,86 @@ HMODULE LoadPkg(const wchar_t* rel) {
 
 typedef jint(JNICALL* CreateVm)(JavaVM**, void**, void*);
 
+// A launcher in the package may start this app from this module (JavaTopMain, beside wWinMain) and pass this table.
+struct JavaBaseApi {
+    uint32_t size, version;
+    void (*log)(const wchar_t* line);
+    const char* (*av_version_info)();
+    const wchar_t* local_folder;
+    uint8_t* top_base;
+    uint64_t top_size;
+    const wchar_t* top_version;
+    const wchar_t* top_from;
+    void (*mark_good)();
+    void (*set_crash_filter)(long (*filter)(void* exception_pointers));
+};
+const JavaBaseApi* g_base = nullptr;
+
+// how the last run ended (LocalState\run_state.txt): running, closed, suspended or crashed
+void RunState(const char* state) {
+    try {
+        std::wstring path = std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str()) + L"\\run_state.txt";
+        HANDLE f = CreateFile2(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(f, state, (DWORD)strlen(state), &w, nullptr);
+            FlushFileBuffers(f);
+            CloseHandle(f);
+        }
+    } catch (...) {}
+}
+
+#ifdef JAVA_FILES_INSIDE
+// this module carries its own Java files (probe.jar, the patches, xbox.security): out\appfiles.inc
+struct AppFile { const wchar_t* name; const unsigned char* data; size_t size; };
+#include "../out/appfiles.inc"
+#endif
+
+// where our own Java files are: the package's app folder, or, when this module is not the package's own copy, the
+// files it carries, written once to LocalState\app-<version>
+std::wstring OwnFiles(std::wstring const& pkg) {
+#ifdef JAVA_FILES_INSIDE
+    if (g_base && g_base->version >= 2 && g_base->top_version && g_base->top_from && wcscmp(g_base->top_from, L"bundled") != 0) {
+        std::wstring ver = g_base->top_version, dir = g_local + L"\\app-" + ver;
+        CreateDirectoryW(dir.c_str(), nullptr);
+        bool ok = true;
+        for (auto const& f : kAppFiles) {
+            std::wstring path = dir + L"\\" + f.name;
+            WIN32_FILE_ATTRIBUTE_DATA a{};
+            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) && a.nFileSizeLow == f.size && !a.nFileSizeHigh) continue;
+            std::wstring part = path + L".part";
+            HANDLE h = CreateFile2(part.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+            DWORD w = 0;
+            bool wrote = h != INVALID_HANDLE_VALUE && WriteFile(h, f.data, (DWORD)f.size, &w, nullptr) && w == f.size;
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            if (!wrote || !MoveFileExW(part.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) { ok = false; break; }
+        }
+        if (ok) {   // the other versions' copies go
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileExW((g_local + L"\\app-*").c_str(), FindExInfoBasic, &fd, FindExSearchLimitToDirectories, nullptr, 0);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    std::wstring n = fd.cFileName, old = g_local + L"\\" + n;
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || n == L"app-" + ver) continue;
+                    WIN32_FIND_DATAW f2;
+                    HANDLE h2 = FindFirstFileExW((old + L"\\*").c_str(), FindExInfoBasic, &f2, FindExSearchNameMatch, nullptr, 0);
+                    if (h2 != INVALID_HANDLE_VALUE) {
+                        do { DeleteFileW((old + L"\\" + f2.cFileName).c_str()); } while (FindNextFileW(h2, &f2));
+                        FindClose(h2);
+                    }
+                    RemoveDirectoryW(old.c_str());
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            Log("own files: %s", Narrow(dir).c_str());
+            return dir;
+        }
+        Log("own files could not be written: the package's are used");
+    }
+#endif
+    return pkg + L"\\app";
+}
+
 
 // ---- sound: Java's XboxAudio line (com.sun.media.sound.XboxAudio) -> ring buffer -> XAudio2 ----
 namespace snd {
@@ -712,6 +795,7 @@ static void RegisterSound(JNIEnv* env) {
 void RunJava() {
     std::wstring pkg = winrt::Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str();
     std::wstring jre = pkg + L"\\jre";
+    std::wstring own = OwnFiles(pkg);   // probe.jar, the patches, xbox.security
     std::wstring tmp = g_local + L"\\tmp";
     CreateDirectoryW(tmp.c_str(), nullptr);
     Log("package: %s", Narrow(pkg).c_str());
@@ -737,16 +821,16 @@ void RunJava() {
         "-XX:ErrorFile=" + Fwd(g_local) + "/hs_err_%p.log",
         "-Djava.home=" + Fwd(jre),
         // (a jar also gets FreeJ2ME-Plus, app\freej2me_plus.jar: the shell starts it for a phone game, 12-08)
-        "-Djava.class.path=" + Fwd(pkg) + "/app/probe.jar;" + (g_jar.empty() ? Fwd(pkg) + "/app/RuneLite.jar" : Fwd(g_jar) + ";" + Fwd(pkg) + "/app/freej2me_plus.jar"),
+        "-Djava.class.path=" + Fwd(own) + "/probe.jar;" + (g_jar.empty() ? Fwd(pkg) + "/app/RuneLite.jar" : Fwd(g_jar) + ";" + Fwd(pkg) + "/app/freej2me_plus.jar"),
         "-Djava.io.tmpdir=" + Fwd(tmp),
         "-Duser.home=" + Fwd(g_local),
         // a jar finds its files next to it; a phone game's settings and saves (FreeJ2ME's config, rms folders) stay in the app
         "-Duser.dir=" + (g_jar.empty() ? Fwd(g_local) : g_j2me ? Fwd(g_local) + "/j2me" : Fwd(g_jar.substr(0, g_jar.find_last_of(L"\/")))),
-        "-Djava.security.properties=" + Fwd(pkg) + "/app/xbox.security",
+        "-Djava.security.properties=" + Fwd(own) + "/xbox.security",
         "-Dprobe.dir=" + Fwd(g_local),
         // AWT: our PlatformGraphicsInfo (in desktop-patch.jar) hands out Caciocavallo's toolkit/screen
-        "--patch-module=java.desktop=" + Fwd(pkg) + "/app/desktop-patch.jar",
-        "--patch-module=java.base=" + Fwd(pkg) + "/app/base-patch.jar",   // temp files on Xbox drives
+        "--patch-module=java.desktop=" + Fwd(own) + "/desktop-patch.jar",
+        "--patch-module=java.base=" + Fwd(own) + "/base-patch.jar",   // temp files on Xbox drives
         "--add-exports=java.desktop/com.github.caciocavallosilano.cacio.ctc=ALL-UNNAMED",
         "--add-exports=java.desktop/com.github.caciocavallosilano.cacio.peer=ALL-UNNAMED",
         "--add-exports=java.desktop/com.github.caciocavallosilano.cacio.peer.managed=ALL-UNNAMED",
@@ -1544,6 +1628,8 @@ winrt::fire_and_forget SignInThenJava() {
 struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     IFrameworkView CreateView() { return *this; }
     void Initialize(CoreApplicationView const& view) {
+        CoreApplication::Suspending([](auto&&, auto&&) { RunState("suspended"); });
+        CoreApplication::Resuming([](auto&&, auto&&) { RunState("running"); });
         view.Activated([](auto&&, winrt::Windows::ApplicationModel::Activation::IActivatedEventArgs const& a) {
             CoreWindow::GetForCurrentThread().Activate();
             using namespace winrt::Windows::ApplicationModel::Activation;
@@ -1574,6 +1660,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         g_local = winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
         g_log = _wfsopen((g_local + L"\\host.log").c_str(), L"w", _SH_DENYNO);
         Log("Java Probe host start");
+        if (g_base && g_base->version >= 2 && g_base->top_version) Log("Game Vault · Java %s (%s)", Narrow(g_base->top_version).c_str(), Narrow(g_base->top_from).c_str());
         HookInput(CoreWindow::GetForCurrentThread());
         g_ready = true;
         StartJava();   // Java needs both: this setup and the activation (it says which program)
@@ -1606,9 +1693,25 @@ LONG WINAPI DelayLoadStandIn(EXCEPTION_POINTERS* e) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+LONG WINAPI CrashFilter(EXCEPTION_POINTERS*) {
+    RunState("crashed");
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     AddVectoredExceptionHandler(1, DelayLoadStandIn);
     init_apartment();
+    SetUnhandledExceptionFilter(CrashFilter);
+    if (g_base && g_base->version >= 2 && g_base->set_crash_filter)   // Windows skips a filter in this module then
+        g_base->set_crash_filter([](void* p) -> long { return CrashFilter(static_cast<EXCEPTION_POINTERS*>(p)); });
+    RunState("running");
+    if (g_base && g_base->version >= 2 && g_base->mark_good)
+        std::thread([] { Sleep(45000); g_base->mark_good(); }).detach();
     CoreApplication::Run(make<App>());
     return 0;
+}
+
+extern "C" __declspec(dllexport) int JavaTopMain(const JavaBaseApi* api) {
+    g_base = api;
+    return wWinMain(nullptr, nullptr, nullptr, 0);
 }
