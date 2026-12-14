@@ -214,6 +214,21 @@ int JavaVk(int v) {   // Windows VirtualKey -> java.awt.event.KeyEvent VK_*
     return 0;
 }
 
+// a key that makes a character (letter, digit, space or punctuation). A physical USB keyboard's typed character
+// comes through CharacterReceived instead of here, so the real symbol and keyboard layout are used, like a PC.
+bool PrintableVk(int win) {
+    if ((win >= 'A' && win <= 'Z') || (win >= '0' && win <= '9')) return true;
+    if (win == 32) return true;   // space
+    switch (win) {
+    case 186: case 187: case 188: case 189: case 190: case 191: case 192:
+    case 219: case 220: case 221: case 222: return true;
+    }
+    return false;
+}
+
+// Ctrl / Alt held on a USB keyboard: then even letter keys are sent as keys (so shortcuts reach the game)
+std::atomic<bool> g_ctrlDown{false}, g_altDown{false};
+
 
 // ---- on-screen keyboard: View on the pad opens the Xbox keyboard; what is typed goes to Java as characters ----
 using namespace winrt::Windows::UI::Text::Core;
@@ -399,7 +414,8 @@ void HookInput(CoreWindow const& w) {
         Push(4, d > 0 ? -1 : 1, 0);
     });
     w.KeyDown([](CoreWindow const&, KeyEventArgs const& e) {
-        int vk = JavaVk((int)e.VirtualKey());   // gamepad buttons (VirtualKey 195+) map to 0 and are skipped
+        int win = (int)e.VirtualKey();
+        int vk = JavaVk(win);   // gamepad buttons (VirtualKey 195+) map to 0 and are skipped
         if (!vk) return;
         // the on-screen keyboard sends each letter twice (as text and as a key): while it is open only the
         // text counts, except Enter
@@ -409,21 +425,41 @@ void HookInput(CoreWindow const& w) {
             e.Handled(true);
             return;
         }
-        {
-            std::lock_guard<std::mutex> l(g_inMu);
-            Push(5, vk, 0);
+        if (vk == 17) g_ctrlDown = true;
+        if (vk == 18) g_altDown = true;
+        // a USB keyboard's letters, digits and symbols come through CharacterReceived (below) as real characters,
+        // so they type with the right layout and case. Only the raw key is sent here for navigation and function
+        // keys, or when Ctrl/Alt is held so shortcuts still reach the game. Printable keys are left un-Handled so
+        // the character event still fires.
+        if (!PrintableVk(win) || g_ctrlDown || g_altDown) {
+            { std::lock_guard<std::mutex> l(g_inMu); Push(5, vk, 0); }
+            e.Handled(true);
+            if (vk == 10 && g_kbOpen) HideKeyboard();   // Enter on the on-screen keyboard sends the chat line
         }
-        e.Handled(true);
-        if (vk == 10 && g_kbOpen) HideKeyboard();   // Enter on the on-screen keyboard sends the chat line
     });
     w.KeyUp([](CoreWindow const&, KeyEventArgs const& e) {
-        int vk = JavaVk((int)e.VirtualKey());
+        int win = (int)e.VirtualKey();
+        int vk = JavaVk(win);
         if (!vk) return;
         if (g_kbOpen && vk != 10) { e.Handled(true); return; }
         if (web::Active()) { e.Handled(true); return; }
+        bool combo = g_ctrlDown || g_altDown;
+        if (vk == 17) g_ctrlDown = false;
+        if (vk == 18) g_altDown = false;
+        if (!PrintableVk(win) || combo) {
+            { std::lock_guard<std::mutex> l(g_inMu); Push(6, vk, 0); }
+            e.Handled(true);
+        }
+    });
+    // a USB keyboard typing a character: send the real character (any letter, capital or symbol, whatever the
+    // keyboard layout) to whatever has focus, the same way the on-screen keyboard does. Enter, Backspace, Tab and
+    // Escape are non-printable keys handled in KeyDown above, so they are skipped here to avoid double input.
+    w.CharacterReceived([](CoreWindow const&, CharacterReceivedEventArgs const& e) {
+        if (g_kbOpen || web::Active()) return;   // those paths send their own characters
+        wchar_t c = (wchar_t)e.KeyCode();
+        if (c < 32 || c == 127) return;
         std::lock_guard<std::mutex> l(g_inMu);
-        Push(6, vk, 0);
-        e.Handled(true);
+        Push(7, (int)c, 0);
     });
     // B on the pad would otherwise ask the shell to go back
     winrt::Windows::UI::Core::SystemNavigationManager::GetForCurrentView().BackRequested(
@@ -443,8 +479,12 @@ void PollPad() {
     auto r = pads.GetAt(0).GetCurrentReading();
     std::lock_guard<std::mutex> l(g_inMu);
     double x = r.LeftThumbstickX, y = r.LeftThumbstickY, m = std::sqrt(x * x + y * y);
-    if (m > 0.18 && !g_kbOpen) {
-        double k = (m - 0.18) / 0.82, speed = 2.0 + 22.0 * k * k;   // slow near the middle for precise clicks
+    // hold the left stick in (L3) for pixel-fine aiming, like slowing a mouse down
+    bool precise = (r.Buttons & GamepadButtons::LeftThumbstick) == GamepadButtons::LeftThumbstick;
+    if (m > 0.14 && !g_kbOpen) {
+        double k = (m - 0.14) / 0.86;
+        double speed = 1.5 + 30.0 * k * k;   // fine near the middle for clicks, fast across the whole screen
+        if (precise) speed *= 0.4;
         g_px = std::clamp((float)(g_px + x / m * speed * k), 0.0f, kW - 1.0f);
         g_py = std::clamp((float)(g_py - y / m * speed * k), 0.0f, kH - 1.0f);
         Push(1, (int)g_px, (int)g_py);
@@ -861,7 +901,18 @@ void RunJava() {
             // current folder (the read-only package folder until now), not from user.dir
             if (!SetCurrentDirectoryW((g_local + L"\\j2me").c_str())) Log("j2me: current folder not set (%lu)", GetLastError());
             opts.push_back("-Dshell.j2me=true");
-            opts.push_back("-Dfile.encoding=ISO_8859_1");   // FreeJ2ME restarts itself without it (no second process on Xbox)
+            // FreeJ2ME restarts itself unless file.encoding is what the game needs (no second process on Xbox):
+            // a Japanese DoJa / i-mode game (GAME.jar with GAME.jam beside it, 12-13) needs Shift_JIS, a J2ME game ISO_8859_1
+            std::wstring jam = g_jar;
+            size_t dot = jam.find_last_of(L'.');
+            bool doja = false;
+            if (dot != std::wstring::npos && dot > jam.find_last_of(L"\\/")) {
+                jam = jam.substr(0, dot) + L".jam";
+                DWORD at = GetFileAttributesW(jam.c_str());
+                doja = at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY);
+            }
+            Log("j2me: %s", doja ? "DoJa game (.jam found): Shift_JIS" : "J2ME game");
+            opts.push_back(doja ? "-Dfile.encoding=Shift_JIS" : "-Dfile.encoding=ISO_8859_1");
         }
     }
     std::vector<JavaVMOption> vo;

@@ -22,11 +22,19 @@ public class Shell {
     static Rectangle dst = new Rectangle(0, 0, 1280, 720);   // where the view lands on the TV
     static BufferedImage tv = new BufferedImage(1280, 720, BufferedImage.TYPE_INT_RGB);
     static PrintStream log;
+    static volatile boolean dojaQuit;          // a DoJa game asked to quit (seen in its log line)
     static boolean j2me;                    // a Java phone game: FreeJ2ME-Plus runs it, the pad presses phone keys
 
     public static void main(String[] args) throws Throwable {
         File dir = new File(System.getProperty("probe.dir", "."));
-        log = new PrintStream(new FileOutputStream(new File(dir, "shell.log")), true, "UTF-8");
+        // the log also watches for a DoJa game's own quit: FreeJ2ME-Plus only logs "I-Appli sent termination
+        // request" and draws "APP TERMINATED!" (Mobile.midlet is never set for DoJa), see the TV loop (12-13)
+        log = new PrintStream(new FileOutputStream(new File(dir, "shell.log")), true, "UTF-8") {
+            @Override public void println(String x) {
+                if (x != null && x.contains("I-Appli sent termination request")) dojaQuit = true;
+                super.println(x);
+            }
+        };
         System.setOut(log);
         System.setErr(log);
         boolean pc = Boolean.getBoolean("shell.pc");
@@ -47,7 +55,24 @@ public class Shell {
             : System.getProperty("shell.args").split(" ");
         if (j2me) {
             // FreeJ2ME checks this and starts a second copy of itself without it; Xbox apps can't start one
-            System.setProperty("file.encoding", "ISO_8859_1");
+            // (the host already picked it: Shift_JIS for a DoJa game with its .jam, ISO_8859_1 for J2ME)
+            if (!"Shift_JIS".equals(System.getProperty("file.encoding"))) System.setProperty("file.encoding", "ISO_8859_1");
+            // A Japanese DoJa / i-mode game (GAME.jar + GAME.jam): FreeJ2ME-Plus finds the .jam only when the path
+            // has no space or other URL-unsafe character ("Illegal character in path", PC too, 12-13), so such a game
+            // is copied as a pair into the app's own folder (user.dir = LocalState\j2me) and runs from there
+            File jam = new File(jar.replaceFirst("(?i)\\.jar$", ".jam"));
+            if (jam.isFile() && !jar.matches("[A-Za-z0-9:/\\\\._-]+")) {
+                try {
+                    String safe = new File(jar).getName().replaceFirst("(?i)\\.jar$", "").replaceAll("[^A-Za-z0-9._-]", "_");
+                    File dojaDir = new File(System.getProperty("user.dir"), "doja");
+                    dojaDir.mkdirs();
+                    File toJar = new File(dojaDir, safe + ".jar"), toJam = new File(dojaDir, safe + ".jam");
+                    java.nio.file.Files.copy(new File(jar).toPath(), toJar.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    java.nio.file.Files.copy(jam.toPath(), toJam.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    log.println("shell: DoJa game copied to " + toJar + " (its path has characters FreeJ2ME can't read)");
+                    jar = toJar.getPath();
+                } catch (Exception e) { log.println("shell: DoJa copy failed: " + e); }
+            }
             // file:///E:/... (FreeJ2ME URL-decodes it; the file:/E:/... form came back "File not found")
             targetArgs = new String[] { new File(jar).toURI().toString().replaceFirst("^file:/+", "file:///") };
         }
@@ -170,6 +195,7 @@ public class Shell {
                         midletField = Class.forName("org.recompile.mobile.Mobile").getDeclaredField("midlet");
                         midletField.setAccessible(true);
                     }
+                    if (dojaQuit) { log.println("shell: the DoJa game closed itself: back to Game Vault"); System.exit(0); }
                     boolean running = midletField.get(null) != null;
                     if (running) midletSeen = true;
                     else if (midletSeen) { log.println("shell: the phone game closed itself: back to Game Vault"); System.exit(0); }
